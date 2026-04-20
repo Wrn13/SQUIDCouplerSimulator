@@ -21,12 +21,10 @@ def main():
 
     # --- Coupling landscape for Q0-Q1 ---
     print("\nComputing coupling landscape...")
-    omega_c_scan = np.linspace(5.0, 7.5, 150)
+    omega_c_scan = np.linspace(4.0, 8.5, 200)
     landscape = system_to_simulate.coupling_landscape(omega_c_scan, qubit_pair=(0, 1))
-    print(f"  g_eff = 0 at omega_c = {landscape['omega_c_zero']:.3f} GHz")
     plot_coupling_landscape(landscape)
-    
-    return
+
     # --- Design CZ pulse ---
     print("\nDesigning CZ pulse...")
     pulse, info = system_to_simulate.make_cz_pulse(
@@ -37,11 +35,13 @@ def main():
     print(f"  Gate time: {info['t_gate']:.1f} ns")
     print(f"  ZZ at operating point: {info['zeta_at_op']*1e3:.2f} MHz")
 
+    return
     # --- Extract target unitary from coherent simulation ---
     print("\nExtracting target unitary (coherent simulation)...")
-    target_U = system_to_simulate.extract_target_unitary(pulse, info["t_gate"], n_steps=300)
+    target_U = system_to_simulate.extract_target_unitary(pulse, info["t_gate"], n_steps=1e9)
     print(f"  Target U shape: {target_U.shape}")
     print(f"  |det(U)| = {abs(np.linalg.det(target_U)):.6f}")
+    print(f"  Target U (computational subspace):\n{target_U[:4, :4]}")
    
 
 if __name__ == "__main__":

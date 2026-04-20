@@ -1,5 +1,6 @@
 import itertools
 from typing import Callable, Optional
+import warnings
 
 import numpy as np
 import qutip as qt
@@ -71,7 +72,7 @@ class TransmonCouplerSystem:
 
         self._a = [self.factory.annihilate(i) for i in range(self.n_qubits + 1)]
         self._n = [self.factory.number(i) for i in range(self.n_qubits + 1)]
-        self._proj_comp = self.factory.computational_projector(self.n_qubits)
+        self._proj_comp = self.factory.computational_projector()
 
 
 
@@ -82,16 +83,16 @@ class TransmonCouplerSystem:
     def _static_hamiltonian(self) -> qt.Qobj:
         """Time-independent part of H (everything except coupler frequency)."""
         H = 0 * self.factory.identity()
-        I = self.factory.identity()
 
         for i, q in enumerate(self.qubits):
             ni = self._n[i]
-            H += q.omega * ni + (q.anharmonicity / 2.0) * ni * (ni - I)
+            ai = self._a[i]
+            H += q.omega * ni + (q.anharmonicity / 2.0) * ai.dag() * ni * ai
 
         nc = self._n[self._coupler_index]
-        H += (self.coupler.anharmonicity / 2.0) * nc * (nc - I)
-
         ac = self._a[self._coupler_index]
+        H += (self.coupler.anharmonicity / 2.0) * ac.dag() * nc * ac
+
         for cp in self.couplings:
             ai = self._a[cp.qubit_index]
             H += cp.g * (ai.dag() * ac + ai * ac.dag())
@@ -131,7 +132,7 @@ class TransmonCouplerSystem:
                     NoiseChannel.QUBIT_RELAXATION, q.label))
             if q.t_phi > 0 and np.isfinite(q.t_phi):
                 c_ops_info.append(CollapseOperatorInfo(
-                    np.sqrt(1.0 / q.t_phi) * self._n[i],
+                    np.sqrt(2.0 / q.t_phi) * self._n[i],
                     NoiseChannel.QUBIT_DEPHASING, q.label))
 
         ci = self._coupler_index
@@ -141,7 +142,7 @@ class TransmonCouplerSystem:
                 NoiseChannel.COUPLER_RELAXATION, "Coupler"))
         if self.coupler.t_phi > 0 and np.isfinite(self.coupler.t_phi):
             c_ops_info.append(CollapseOperatorInfo(
-                np.sqrt(1.0 / self.coupler.t_phi) * self._n[ci],
+                np.sqrt(2.0 / self.coupler.t_phi) * self._n[ci],
                 NoiseChannel.COUPLER_DEPHASING, "Coupler"))
         return c_ops_info
 
@@ -178,82 +179,317 @@ class TransmonCouplerSystem:
     # Coupling landscape analysis
     # ---------------------------------------------------------------
 
+    def _find_dressed_state(self, evals, evecs, target, used: set[int]):
+        """Return (energy, eigvec, index, overlap_sq) for the unused
+        eigenstate with largest |<eigvec|target>|^2."""
+        best_ov = -1.0
+        best_k = -1
+        for k, ev in enumerate(evecs):
+            if k in used:
+                continue
+            ov = abs(ev.overlap(target)) ** 2
+            if ov > best_ov:
+                best_ov = ov
+                best_k = k
+        return evals[best_k], evecs[best_k], best_k, best_ov
+ 
+ 
+    def _bare_state(self, factory_dims, qubit_excitations: dict[int, int],
+                    coupler_excitation: int = 0) -> qt.Qobj:
+        """Build a bare computational-style basis state.
+        `qubit_excitations` maps qubit index -> level (default 0).
+        Coupler is last dim."""
+        n_subsystems = len(factory_dims)
+        n_qubits = n_subsystems - 1
+        levels = [qubit_excitations.get(k, 0) for k in range(n_qubits)]
+        vecs = [qt.basis(factory_dims[k], levels[k]) for k in range(n_qubits)]
+        vecs.append(qt.basis(factory_dims[-1], coupler_excitation))
+        return qt.tensor(vecs)
+    
+    
     def coupling_landscape(
         self,
         omega_c_array: np.ndarray,
         qubit_pair: tuple[int, int] = (0, 1),
+        overlap_warn_threshold: float = 0.5,
+        n_eigenstates: Optional[int] = None,
     ) -> dict:
         """
-        Compute effective coupling g_eff and ZZ interaction zeta
-        as a function of coupler frequency by exact diagonalization.
-
+        Compute g_eff and zeta_ZZ vs coupler frequency by exact
+        diagonalization.
+    
+        For each omega_c:
+        1. Diagonalize the static Hamiltonian.
+        2. Identify dressed versions of the four computational states
+            {|00>, |10>, |01>, |11>} (qubits qi, qj; coupler in |0>)
+            via maximum overlap.
+        3. zeta_ZZ = E11 - E10 - E01 + E00.
+        4. For g_eff: project H onto the 2D span of the two
+            single-excitation dressed states and read the off-diagonal
+            magnitude. This gives the effective qubit-qubit coupling
+            in the dressed-state picture, naturally including all
+            coupler-mediated and direct contributions, with the
+            correct sign convention folded into the magnitude.
+    
         Args:
             omega_c_array: Coupler frequencies to scan (GHz).
             qubit_pair: Which two qubits to analyze.
-
+            overlap_warn_threshold: Emit one warning if min overlap
+                across the sweep falls below this (likely avoided
+                crossing).
+            n_eigenstates: How many lowest eigenstates to compute per
+                diagonalization. Defaults to min(32, full dimension).
+    
         Returns:
-            Dict with 'omega_c', 'g_eff', 'zeta_ZZ', 'omega_c_zero',
-            'energies'.
+            Dict with 'omega_c', 'g_eff', 'zeta_ZZ', 'omega_c_g_zero',
+            'omega_c_zz_zero', 'energies', 'min_overlap'.
         """
         qi, qj = qubit_pair
-
-        # Build bare computational states for overlap identification
-        n_q = self.n_qubits
-        def _state(ni, nj):
-            levels = [0] * n_q
-            levels[qi] = ni
-            levels[qj] = nj
-            return self._comp_state(*levels)
-
-        psi_00, psi_10 = _state(0, 0), _state(1, 0)
-        psi_01, psi_11 = _state(0, 1), _state(1, 1)
-
-        g_eff_arr = np.zeros_like(omega_c_array)
-        zeta_arr = np.zeros_like(omega_c_array)
-        energies = {"00": [], "10": [], "01": [], "11": []}
-
+        dims = self.factory.dims
+        full_dim = int(np.prod(dims))
+        if n_eigenstates is None:
+            n_eigenstates = min(32, full_dim)
+    
+        # Bare targets for the four computational states
+        targets = {
+            "00": self._bare_state(dims, {}),
+            "10": self._bare_state(dims, {qi: 1}),
+            "01": self._bare_state(dims, {qj: 1}),
+            "11": self._bare_state(dims, {qi: 1, qj: 1}),
+            "20": self._bare_state(dims, {qi: 2}),
+        }
+    
+        # Output accumulators
+        g_eff = np.zeros_like(omega_c_array, dtype=float)
+        zeta_zz = np.zeros_like(omega_c_array, dtype=float)
+        energies = {k: np.zeros_like(omega_c_array, dtype=float) for k in targets}
+        overlap_log = np.zeros_like(omega_c_array, dtype=float)
+    
         for idx, omega_c in enumerate(omega_c_array):
             H = self.static_hamiltonian_at(omega_c)
-            evals, evecs = H.eigenstates(eigvals=0)
+            evals, evecs = H.eigenstates(eigvals=n_eigenstates)
+    
+            # --- identify the four dressed computational states ---
+            used: set[int] = set()
+            dressed = {}
+            min_ov = 1.0
+            for label in ("00", "10", "01", "11", "20"):
+                E, psi, k, ov = self._find_dressed_state(
+                    evals, evecs, targets[label], used
+                )
+                used.add(k)
+                dressed[label] = (E, psi)
+                min_ov = min(min_ov, ov)
+    
+            # --- populate energy arrays ---
+            for label in energies:
+                energies[label][idx] = dressed[label][0].real
+    
+            # --- zeta_ZZ ---
+            E00 = dressed["00"][0]
+            E10 = dressed["10"][0]
+            E01 = dressed["01"][0]
+            E11 = dressed["11"][0]
+            E20 = dressed["20"][0]
+            zeta_zz[idx] = (E20 - E11).real
+    
 
-            def _find_energy(target_psi):
-                overlaps = np.array([
-                    abs(ev.overlap(target_psi))**2
-                    for ev in evecs
-                ])
-                return evals[np.argmax(overlaps)]
-
-            E00 = _find_energy(psi_00)
-            E10 = _find_energy(psi_10)
-            E01 = _find_energy(psi_01)
-            E11 = _find_energy(psi_11)
-
-            energies["00"].append(E00)
-            energies["10"].append(E10)
-            energies["01"].append(E01)
-            energies["11"].append(E11)
-
-            # Effective exchange coupling from Hamiltonian matrix element
-            g_eff_arr[idx] = abs(
-                _extract_scalar(psi_10.dag() * H * psi_01)
+            # --- g_eff from the 2x2 block of H on the two single-
+            #     excitation dressed states ---
+            # In the dressed-eigenbasis, |10> and |01> are already
+            # eigenvectors of H with eigenvalues E10, E01. So <10|H|01> = 0
+            # trivially in that basis. But the *physical* g_eff is the
+            # off-diagonal we would see in the basis of the two bare
+            # states -- or equivalently, of any orthonormal basis in the
+            # same 2D span that aligns with the local-qubit character.
+            #
+            # We construct a "qubit-aligned" orthonormal basis {|a>, |b>}
+            # in span{|psi_10_dressed>, |psi_01_dressed>} by Gram-Schmidt
+            # against the bare targets |10_bare>, |01_bare>, projected
+            # into the dressed span. Then g_eff = |<a|H|b>|.
+            psi_10 = dressed["10"][1]
+            psi_01 = dressed["01"][1]
+    
+            # Project bare targets onto the 2D dressed span.
+            # In this span, |10_bare> = c1 |psi_10> + c2 |psi_01>
+            c10_10 = _extract_scalar(psi_10.dag() * targets["10"])
+            c10_01 = _extract_scalar(psi_01.dag() * targets["10"])
+            c01_10 = _extract_scalar(psi_10.dag() * targets["01"])
+            c01_01 = _extract_scalar(psi_01.dag() * targets["01"])
+    
+            # Build 2x2 coefficient matrix C: columns are the projections
+            # of |10_bare>, |01_bare> onto (|psi_10>, |psi_01>).
+            C = np.array([[c10_10, c01_10],
+                        [c10_01, c01_01]], dtype=complex)
+    
+            # QR-orthonormalize the columns of C to get a 2x2 change-of-
+            # basis from dressed eigenbasis to qubit-aligned basis.
+            Q, _ = np.linalg.qr(C)
+    
+            # H restricted to the dressed span is diag(E10, E01).
+            H_dressed_block = np.diag([E10.real, E01.real])
+    
+            # Rotate into the qubit-aligned basis.
+            H_aligned = Q.conj().T @ H_dressed_block @ Q
+    
+            # g_eff is the off-diagonal magnitude.
+            g_eff[idx] = abs(H_aligned[0, 1])
+    
+            overlap_log[idx] = min_ov
+    
+        # Single warning if any sweep point was ambiguous
+        worst_overall = float(overlap_log.min())
+        if worst_overall < overlap_warn_threshold:
+            worst_idx = int(overlap_log.argmin())
+            warnings.warn(
+                f"coupling_landscape: worst dressed-state overlap was "
+                f"{worst_overall:.2f} at omega_c = "
+                f"{omega_c_array[worst_idx]:.4f} GHz. Values near this "
+                f"point may be unreliable (avoided crossing).",
+                stacklevel=2,
             )
-
-            # ZZ interaction (exact)
-            zeta_arr[idx] = E11 - E10 - E01 + E00
-
-        for key in energies:
-            energies[key] = np.array(energies[key])
-
-        zero_idx = np.argmin(np.abs(g_eff_arr))
-
+    
         return {
             "omega_c": omega_c_array,
-            "g_eff": g_eff_arr,
-            "zeta_ZZ": zeta_arr,
-            "omega_c_zero": omega_c_array[zero_idx],
+            "g_eff": g_eff,
+            "zeta_ZZ": zeta_zz,
+            "omega_c_g_zero": float(omega_c_array[int(np.argmin(np.abs(g_eff)))]),
+            "omega_c_zz_zero": float(omega_c_array[int(np.argmin(np.abs(zeta_zz)))]),
             "energies": energies,
             "qubit_pair": qubit_pair,
+            "min_overlap": overlap_log,
         }
+    
+    def extract_target_unitary(
+        self,
+        flux_pulse: Callable[[float, dict], float],
+        t_gate: float,
+        n_steps: int = 500,
+        remove_single_qubit_phases: bool = True,
+        solver_options: Optional[qt.Options] = None,
+    ) -> np.ndarray:
+        """
+        Compute the noiseless gate unitary by propagating the
+        full time-dependent Hamiltonian and projecting into the
+        computational subspace.
+    
+        This uses a single call to qt.propagator rather than 2^N
+        separate mesolve evolutions. The result is a consistent
+        unitary up to a single global phase.
+        """
+        H = self.hamiltonian(flux_pulse)
+        if solver_options is None:
+            solver_options = {
+                "nsteps":n_steps, "atol":1e-12, "rtol":1e-10,
+                "store_final_state":True,
+            }
+    
+        # propagator returns U(t_gate) for the full Hilbert space.
+        # We only need the final-time propagator, not the full list.
+        print("Pre propagator:")
+        U_full = qt.propagator(
+            H, [0.0, t_gate], c_ops=[], options=solver_options,
+        )
+        print("Post propagator.")
+        # QuTiP may return a list-of-Qobj or a single Qobj depending
+        # on version; normalize:
+        if isinstance(U_full, list):
+            U_full_final = U_full[-1]
+        else:
+            U_full_final = U_full
+    
+        # Project into the 2^N computational subspace.
+        d = 2 ** self.n_qubits
+        comp_states = self._computational_basis_states()
+        U = np.zeros((d, d), dtype=complex)
+        for j, psi_j in enumerate(comp_states):
+            psi_out = U_full_final * psi_j
+            for i, psi_i in enumerate(comp_states):
+                U[i, j] = _extract_scalar(psi_i.dag() * psi_out)
+    
+        # Sanity: the column norms tell us how much probability
+        # leaked out of the computational subspace.
+        col_norms_sq = np.sum(np.abs(U) ** 2, axis=0)
+        if np.any(col_norms_sq < 0.99):
+            worst = float(np.min(col_norms_sq))
+            warnings.warn(
+                f"Target unitary has column norm-sq as low as {worst:.4f} — "
+                f"significant leakage during coherent evolution. The "
+                f"projection is no longer close to unitary and fidelity "
+                f"numbers against it will be misleading.",
+                stacklevel=2,
+            )
+    
+        if remove_single_qubit_phases:
+            U = self._remove_local_z_phases(U)
+    
+        return U
+    
+    
+    # ---------------------------------------------------------------
+    # Corrected local-Z phase removal
+    # ---------------------------------------------------------------
+    
+    def _remove_local_z_phases(self, U: np.ndarray) -> np.ndarray:
+        """
+        Remove single-qubit Z rotations from U.
+    
+        The ansatz is:
+            U_entangling = diag(exp(-i phi_j)) @ U
+        where phi_j = global_phase + sum_{k: bit_k(j) = 1} theta_k.
+    
+        We fix {theta_k} and global_phase by requiring the diagonal
+        entries on the single-excitation states to be real positive:
+            arg U[0,0]     = global_phase  =>  phi_0 = global_phase
+            arg U[2^k,2^k] = global_phase + theta_k
+    
+        After correction, the |00...> element is +1, all single-excitation
+        diagonals are +1, and the higher-excitation diagonals retain the
+        entangling content (e.g. for CZ, U_corrected[3,3] = -1).
+    
+        Falls back gracefully if diagonal magnitudes are too small to
+        have meaningful angles.
+        """
+        d = U.shape[0]
+        n_qubits = int(np.log2(d))
+        if 2 ** n_qubits != d:
+            raise ValueError(f"U has non-power-of-2 dimension {d}")
+    
+        MAG_TOL = 1e-6
+    
+        if abs(U[0, 0]) < MAG_TOL:
+            warnings.warn(
+                f"|U[0,0]| = {abs(U[0,0]):.2e} is tiny; local Z extraction "
+                f"unreliable. Skipping phase correction.",
+                stacklevel=2,
+            )
+            return U
+    
+        global_phase = np.angle(U[0, 0])
+    
+        thetas = np.zeros(n_qubits)
+        for k in range(n_qubits):
+            idx = 1 << k
+            if abs(U[idx, idx]) < MAG_TOL:
+                warnings.warn(
+                    f"|U[{idx},{idx}]| = {abs(U[idx,idx]):.2e} too small "
+                    f"for phase extraction on qubit {k}. Setting theta_k = 0.",
+                    stacklevel=2,
+                )
+                thetas[k] = 0.0
+            else:
+                thetas[k] = np.angle(U[idx, idx]) - global_phase
+    
+        phase_diag = np.zeros(d, dtype=complex)
+        for j in range(d):
+            phi_j = global_phase
+            for k in range(n_qubits):
+                if j & (1 << k):
+                    phi_j += thetas[k]
+            phase_diag[j] = np.exp(-1j * phi_j)
+    
+        return np.diag(phase_diag) @ U
+
 
     def find_cz_operating_point(
         self,
@@ -308,7 +544,7 @@ class TransmonCouplerSystem:
             (pulse_callable, gate_info_dict)
         """
         op = self.find_cz_operating_point(landscape, target_gate_time)
-        omega_idle = landscape["omega_c_zero"]
+        omega_idle = landscape["omega_c_zz_zero"]
         omega_op = op["omega_c_op"]
         t_gate = op["gate_time_actual"]
 
@@ -347,123 +583,6 @@ class TransmonCouplerSystem:
             "qubit_pair": landscape["qubit_pair"],
         }
         return pulse, info
-
-    # ---------------------------------------------------------------
-    # Target unitary extraction
-    # ---------------------------------------------------------------
-
-    def extract_target_unitary(
-        self,
-        flux_pulse: Callable[[float, dict], float],
-        t_gate: float,
-        n_steps: int = 500,
-        remove_single_qubit_phases: bool = True,
-    ) -> np.ndarray:
-        """
-        Extract the target unitary by running a coherent (noiseless)
-        simulation and projecting the propagator into the computational
-        subspace.
-
-        Optionally removes single-qubit Z phases, since these can be
-        absorbed into virtual Z gates at zero cost.
-
-        Args:
-            flux_pulse: The pulse to characterize.
-            t_gate: Gate duration (ns).
-            n_steps: Time steps for simulation.
-            remove_single_qubit_phases: If True, factor out local Z
-                rotations to isolate the entangling content.
-
-        Returns:
-            d x d unitary matrix (d = 2^N) in the computational subspace.
-        """
-        d = 2 ** self.n_qubits
-        comp_states = self._computational_basis_states()
-
-        # Run coherent simulation (no collapse operators)
-        results = self.simulate(
-            flux_pulse, t_gate, n_steps,
-            initial_states=comp_states,
-            enabled_channels=set(),  # empty = no noise
-        )
-
-        # Build the propagator in the computational subspace:
-        # U[i, j] = <comp_i | psi_out_j>
-        # where psi_out_j is the output of evolving |comp_j>.
-        U = np.zeros((d, d), dtype=complex)
-        for j, res in enumerate(results):
-            psi_out = res.states[-1]
-            if psi_out.isoper:
-                # mesolve returns density matrices; extract columns
-                # by overlap. For coherent evolution rho = |psi><psi|,
-                # so <i|rho|j> doesn't directly give U. Instead,
-                # take the square root via eigendecomposition.
-                rho = psi_out
-                for i, psi_i in enumerate(comp_states):
-                    U[i, j] = _extract_scalar(psi_i.dag() * rho * comp_states[j])
-                    # This gives U[i,j]*conj(U[j,j]) for pure states.
-                    # For a cleaner extraction, use the fact that for
-                    # pure-state evolution, rho_ij = <i|psi><psi|j>,
-                    # and |psi> = U|j>, so rho_ij = U_ij * U_jj^*.
-                    # We can extract U up to a global phase per column.
-                # Simpler: for coherent evolution, the density matrix
-                # is rank-1. Extract the state vector.
-                _, evecs_rho = rho.eigenstates()
-                psi_vec = evecs_rho[-1]  # largest eigenvalue = 1
-                for i, psi_i in enumerate(comp_states):
-                    U[i, j] = _extract_scalar(psi_i.dag() * psi_vec)
-            else:
-                # ket output
-                for i, psi_i in enumerate(comp_states):
-                    U[i, j] = _extract_scalar(psi_i.dag() * psi_out)
-
-        if remove_single_qubit_phases:
-            U = self._remove_local_z_phases(U)
-
-        return U
-
-    @staticmethod
-    def _remove_local_z_phases(U: np.ndarray) -> np.ndarray:
-        """
-        Remove single-qubit Z rotations from U, leaving only the
-        entangling content.
-
-        For N qubits, the local Z phases are the 2^N diagonal phases
-        that factorize as tensor products of single-qubit Z(theta_i).
-        There are N free parameters (one per qubit). We fix them by
-        demanding that the first row and first column of U have
-        uniform phase (i.e., the |00...0> state is the phase reference).
-        """
-        d = U.shape[0]
-        n_qubits = int(np.log2(d))
-
-        # Extract the phase of U[0, j] for each computational basis state |j>.
-        # A Z rotation on qubit k by angle theta_k multiplies |j> by
-        # exp(-i theta_k / 2) if bit k of j is 1, or exp(+i theta_k / 2) if 0.
-        # We choose theta_k to zero the phases of the first column.
-
-        # Phase of the |0...0> -> |0...0> element sets global phase
-        global_phase = np.angle(U[0, 0])
-
-        # For each qubit k, the phase of U[0, 2^k] relative to U[0, 0]
-        # gives the Z rotation angle for qubit k.
-        phases = np.zeros(n_qubits)
-        for k in range(n_qubits):
-            idx = 1 << k  # basis state with only qubit k excited
-            if abs(U[0, idx]) > 1e-10:
-                phases[k] = np.angle(U[0, idx]) - global_phase
-
-        # Build the diagonal Z correction matrix
-        Z_diag = np.zeros(d, dtype=complex)
-        for j in range(d):
-            phase_j = global_phase
-            for k in range(n_qubits):
-                if j & (1 << k):
-                    phase_j += phases[k]
-            Z_diag[j] = np.exp(-1j * phase_j)
-
-        U_corrected = np.diag(Z_diag) @ U
-        return U_corrected
 
     # ---------------------------------------------------------------
     # Simulation

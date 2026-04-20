@@ -11,20 +11,28 @@ def plot_coupling_landscape(landscape: dict) -> plt.Figure:
     """Plot g_eff and zeta_ZZ vs coupler frequency."""
     omega_c = landscape["omega_c"]
     qi, qj = landscape["qubit_pair"]
+    g_eff = landscape["g_eff"]
+    zeta_zz = landscape["zeta_ZZ"]
+    print(f"omega_c range: [{omega_c.min():.3f}, {omega_c.max():.3f}] GHz")
+    print(f"g_eff range:   [{g_eff.min():.4e}, {g_eff.max():.4e}] GHz")
+    print(f"zeta range:    [{zeta_zz.min():.4e}, {zeta_zz.max():.4e}] GHz")
+    print(f"Signs of zeta at endpoints: {np.sign(zeta_zz[0])}, {np.sign(zeta_zz[-1])}")
+
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
 
-    ax1.plot(omega_c, landscape["g_eff"] * 1e3, "b-", lw=1.5)
-    ax1.axvline(landscape["omega_c_zero"], color="gray", ls="--", lw=0.8,
-                label=f'$\\tilde{{g}}=0$ at {landscape["omega_c_zero"]:.3f} GHz')
+    ax1.plot(omega_c, g_eff * 1e3, "b-", lw=1.5)
+    ax1.axvline(landscape["omega_c_g_zero"], color="gray", ls="--", lw=0.8,
+                label=f'$\\tilde{{g}}=0$ at {landscape["omega_c_g_zero"]:.3f} GHz')
     ax1.set_ylabel("$|\\tilde{g}_{\\mathrm{eff}}|/2\\pi$ (MHz)")
     ax1.set_title(f"Coupling landscape: Q{qi}-Q{qj}")
     ax1.legend()
     ax1.grid(True, alpha=0.3)
 
-    ax2.plot(omega_c, landscape["zeta_ZZ"] * 1e3, "r-", lw=1.5)
+    ax2.plot(omega_c, zeta_zz * 1e3, "r-", lw=1.5)
     ax2.axhline(0, color="gray", ls="-", lw=0.5)
-    ax2.axvline(landscape["omega_c_zero"], color="gray", ls="--", lw=0.8)
+    ax2.axvline(landscape["omega_c_zz_zero"], color="gray", ls="--", lw=0.8,
+                label=f'$\\zeta_{{ZZ}}=0$ at {landscape["omega_c_zz_zero"]:.3f} GHz')
     ax2.set_xlabel("Coupler frequency $\\omega_c/2\\pi$ (GHz)")
     ax2.set_ylabel("$\\zeta_{ZZ}/2\\pi$ (MHz)")
     ax2.grid(True, alpha=0.3)

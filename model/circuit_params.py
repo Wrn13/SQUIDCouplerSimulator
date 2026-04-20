@@ -47,19 +47,47 @@ class NodeType(Enum):
 
 @dataclass
 class TransmonCircuit:
-    """Physical parameters for a fixed-frequency transmon qubit."""
+    """
+    Physical parameters for a fixed-frequency transmon qubit.
+
+    Attributes:
+        label: Human-readable identifier for the qubit.
+        E_J: Josephson energy E_J/h, in GHz.
+        C_shunt: Shunt capacitance, in fF.
+        t1: Intrinsic energy relaxation time (from dielectric loss, QP
+            tunneling, etc. — excludes Purcell), in ns.
+        t_phi: Intrinsic pure dephasing time (from charge/flux noise —
+            excludes photon shot noise), in ns.
+        n_levels: Truncation dimension for the transmon Hilbert space.
+        node_type: Classification tag; do not override.
+    """
     label: str
-    E_J: float          # Josephson energy E_J/h (GHz)
-    C_shunt: float      # Shunt capacitance (fF)
-    t1: float           # Intrinsic T1 (ns)
-    t_phi: float        # Intrinsic T_phi (ns)
+    E_J: float
+    C_shunt: float
+    t1: float
+    t_phi: float
     n_levels: int = 4
     node_type: NodeType = NodeType.TRANSMON
 
 
 @dataclass
 class SQUIDCouplerCircuit:
-    """Physical parameters for a flux-tunable SQUID coupler."""
+    """
+    Physical parameters for a flux-tunable SQUID coupler.
+
+    Attributes:
+        E_J_sum: Total Josephson energy E_{J1} + E_{J2}, in GHz.
+        d: Junction asymmetry (E_{J1} - E_{J2}) / (E_{J1} + E_{J2}),
+            dimensionless in [-1, 1]. Zero for symmetric SQUIDs.
+        C_shunt: Shunt capacitance, in fF.
+        phi_ext_idle: External flux at the idle operating point, in
+            units of Phi_0. Zero corresponds to the upper sweet spot.
+        t1: Intrinsic energy relaxation time, in ns.
+        t_phi: Intrinsic pure dephasing time (includes flux noise
+            contribution if biased away from sweet spot), in ns.
+        n_levels: Truncation dimension.
+        node_type: Classification tag; do not override.
+    """
     E_J_sum: float
     d: float
     C_shunt: float
@@ -85,107 +113,141 @@ class SQUIDCouplerCircuit:
 @dataclass
 class ResonatorCircuit:
     """
-    Physical parameters for a readout resonator (linear LC oscillator).
+    Physical parameters for a readout resonator (linear LC oscillator)
+    dedicated to a single transmon.
 
-    The resonator frequency is set by its inductance and capacitance:
-        omega_r = 1 / sqrt(L_r * C_r)
+    Defined by its resonant frequency and characteristic impedance,
+    which is how superconducting resonators are specified in the
+    literature. The inductance and capacitance are:
+        L_r = Z_r / (2π f_r)
+        C_r = 1 / (2π f_r Z_r)
 
-    But in a multi-node circuit, C_r is the *self-capacitance* of the
-    resonator node (including its shunt and contributions from mutual
-    capacitances to other nodes), while L_r sets the inductive energy.
-
-    The inductive energy is:
-        E_L = (Phi_0 / 2pi)^2 / L_r    [Joules]
-        E_L / h                          [Hz]
+    Attributes:
+        coupled_qubit_index: Index into the transmons list; this
+            resonator reads out exactly that qubit.
+        frequency: Resonant frequency f_r, in GHz. Typical: 5-8 GHz,
+            detuned ~1-2 GHz from the qubit.
+        impedance: Characteristic impedance Z_r = sqrt(L_r / C_r),
+            in Ohms. Typical: 50 Ω for coplanar waveguide, up to a few
+            kΩ for high-impedance lumped-element designs.
+        C_coupling: Mutual capacitance between this resonator and its
+            coupled qubit, in fF. Determines the qubit-resonator
+            coupling strength g.
+        kappa_ext: External decay rate to the feedline (resonator
+            linewidth), in GHz. Typical: 1-5 MHz = 0.001-0.005 GHz.
+        n_thermal: Residual thermal photon population, dimensionless.
+            Typical: 1e-3 to 1e-2 for well-filtered cryostats.
+        node_type: Classification tag; do not override.
     """
     label: str
-    coupled_qubit_index: int   # Which qubit this resonator reads out
-    E_L: float                 # Inductive energy E_L/h (GHz)
-    C_shunt: float             # Self-capacitance of resonator (fF)
-    kappa_ext: float           # External decay rate to feedline (GHz)
-    n_thermal: float = 0.005   # Residual thermal photon population
+    coupled_qubit_index: int
+    frequency: float
+    impedance: float
+    C_coupling: float
+    kappa_ext: float
+    n_thermal: float = 0.005
     node_type: NodeType = NodeType.RESONATOR
 
-    @staticmethod
-    def from_frequency_and_impedance(
-        label: str,
-        coupled_qubit_index: int,
-        omega_r: float,
-        Z_r: float,
-        kappa_ext: float,
-        n_thermal: float = 0.005,
-    ) -> "ResonatorCircuit":
-        """
-        Construct from target frequency and characteristic impedance.
+    @property
+    def inductance_nH(self) -> float:
+        """Inductance L_r = Z_r / (2π f_r), in nH."""
+        omega_SI = 2.0 * np.pi * self.frequency * 1e9
+        L_SI = self.impedance / omega_SI
+        return L_SI * 1e9
 
-        More intuitive than specifying E_L and C_shunt directly.
-
-        Args:
-            omega_r: Target resonator frequency (GHz, as f not omega).
-            Z_r: Characteristic impedance (Ohms). Typical: 50 Ohm for
-                 CPW, can be higher for lumped-element designs.
-            kappa_ext: External linewidth (GHz).
-            n_thermal: Thermal photon population.
-
-        Returns:
-            ResonatorCircuit with E_L and C_shunt computed from omega_r, Z_r.
-        """
-        # omega = 1/sqrt(LC), Z = sqrt(L/C)
-        # => L = Z / omega, C = 1 / (Z * omega)
-        # But omega here is in GHz (angular freq / 2pi), and we need SI.
-        # omega_SI = 2pi * omega_GHz * 1e9
-
-        omega_SI = 2.0 * np.pi * omega_r * 1e9  # rad/s
-        L_r = Z_r / omega_SI                      # Henries
-        C_r = 1.0 / (Z_r * omega_SI)              # Farads
-
-        # Convert to our units
-        C_shunt_fF = C_r * 1e15                    # fF
-        E_L_J = (_Phi0 / (2.0 * np.pi))**2 / L_r  # Joules
-        E_L_GHz = E_L_J / _h * 1e-9                # GHz
-
-        return ResonatorCircuit(
-            label=label,
-            coupled_qubit_index=coupled_qubit_index,
-            E_L=E_L_GHz,
-            C_shunt=C_shunt_fF,
-            kappa_ext=kappa_ext,
-            n_thermal=n_thermal,
-        )
+    @property
+    def capacitance_fF(self) -> float:
+        """Capacitance C_r = 1 / (2π f_r Z_r), in fF."""
+        omega_SI = 2.0 * np.pi * self.frequency * 1e9
+        C_SI = 1.0 / (self.impedance * omega_SI)
+        return C_SI * 1e15
 
 
 @dataclass
 class MutualCapacitance:
-    """Mutual capacitance between two nodes (any type)."""
+    """
+    Mutual capacitance between two non-resonator nodes
+    (qubit-qubit or qubit-coupler).
+
+    Resonator-qubit couplings are specified via ResonatorCircuit.C_coupling,
+    not through this class.
+
+    Attributes:
+        node_i: Index of first node in the global node ordering
+            [Q_0, ..., Q_{N-1}, Coupler, R_0, ..., R_{N-1}].
+        node_j: Index of second node. Must differ from node_i and
+            neither can be a resonator node.
+        C: Mutual capacitance, in fF, positive.
+    """
     node_i: int
     node_j: int
-    C: float  # fF, positive
+    C: float
+
+
+# ---------------------------------------------------------------------------
+# Quantized output
+# ---------------------------------------------------------------------------
 
 @dataclass
 class FullQuantizedParams:
-    """All Hamiltonian parameters from circuit quantization with resonators."""
-    # Node metadata
+    """
+    All Hamiltonian parameters from circuit quantization with resonators.
+
+    Attributes:
+        node_labels: Human-readable labels for every node, in global
+            ordering [Q_0..Q_{N-1}, Coupler, R_0..R_{N-1}].
+        node_types: NodeType enum for each node, same ordering.
+        n_transmons: Number of transmon qubits, N.
+        n_nonlinear: Number of nonlinear nodes = N + 1 (qubits + coupler).
+        n_resonators: Number of resonators, M (typically M = N).
+        n_total: Total number of nodes = N + 1 + M.
+        E_C: Charging energies E_{C,i}/h for every node, shape (n_total,),
+            in GHz.
+        E_J: Josephson (for transmons/coupler) or inductive (for
+            resonators) energies, shape (n_total,), in GHz.
+        omega: Transition frequencies f_01 (not angular frequency) for
+            every node, shape (n_total,), in GHz.
+        anharmonicity: Anharmonicity alpha for every node, shape
+            (n_total,), in GHz. Zero for resonator nodes.
+        g: Coupling strength matrix among nonlinear nodes only, shape
+            (n_nonlinear, n_nonlinear), symmetric, in GHz. Resonator
+            couplings are captured via the perturbative corrections,
+            not this matrix.
+        C_matrix: Full Maxwell capacitance matrix for all nodes, shape
+            (n_total, n_total), in fF. Diagonal = total capacitance at
+            each node; off-diagonal = negative of mutual capacitance.
+        C_inv: Inverse of C_matrix, in 1/fF.
+        lamb_shifts: Qubit frequency shifts from virtual photon exchange
+            with readout resonators, shape (n_nonlinear,), in GHz.
+            Entry i is the Lamb shift on node i; zero for nodes without
+            a dedicated resonator (including the coupler).
+        dispersive_shifts: Dispersive shifts chi (per photon) for each
+            nonlinear node, shape (n_nonlinear,), in GHz. The qubit
+            frequency shifts by 2·chi per photon in its resonator.
+        purcell_rates: Purcell decay rates induced by readout resonator
+            coupling, shape (n_nonlinear,), in 1/ns. Adds to the
+            intrinsic 1/T1.
+        photon_dephasing_rates: Pure dephasing rates from residual
+            thermal photons in the readout resonators, shape
+            (n_nonlinear,), in 1/ns. Adds to the intrinsic 1/T_phi.
+    """
     node_labels: list[str]
     node_types: list[NodeType]
-    n_transmons: int        # N (qubits only, not coupler)
-    n_nonlinear: int        # N + 1 (qubits + coupler)
-    n_resonators: int       # M
-    n_total: int            # N + 1 + M
+    n_transmons: int
+    n_nonlinear: int
+    n_resonators: int
+    n_total: int
 
-    # Per-node energies (all GHz)
-    E_C: np.ndarray         # Charging energies, shape (n_total,)
-    E_J: np.ndarray         # Josephson energies (nonlinear) or E_L (linear)
-    omega: np.ndarray       # Transition frequencies, shape (n_total,)
-    anharmonicity: np.ndarray  # Alpha; zero for resonators
+    E_C: np.ndarray
+    E_J: np.ndarray
+    omega: np.ndarray
+    anharmonicity: np.ndarray
 
-    # Full coupling matrix
-    g: np.ndarray           # g_{ij} (GHz), shape (n_total, n_total)
-
-    # Matrices
+    g: np.ndarray
     C_matrix: np.ndarray
     C_inv: np.ndarray
 
-    # Perturbative resonator corrections (computed after quantization)
-    chi: Optional[np.ndarray] = None      # Dispersive shifts chi_{q,r} (GHz)
-    purcell_rates: Optional[np.ndarray] = None  # Purcell rates (1/ns)
-    photon_dephasing_rates: Optional[np.ndarray] = None  # (1/ns)
+    lamb_shifts: Optional[np.ndarray] = None
+    dispersive_shifts: Optional[np.ndarray] = None
+    purcell_rates: Optional[np.ndarray] = None
+    photon_dephasing_rates: Optional[np.ndarray] = None
