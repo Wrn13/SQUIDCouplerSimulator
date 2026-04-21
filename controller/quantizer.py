@@ -332,16 +332,16 @@ def _print_quantization_results(
     # Node parameters. For transmons/coupler the "E" column shows E_J;
     # for resonators it shows the frequency (they don't have a Josephson
     # energy). The f_01 column shows the transition frequency in both cases.
-    print(f"\n{'Node':<10} {'Type':<12} {'E_J / f_r':>10} {'E_C':>8} "
+    print(f"\n{'Node':<10} {'Type':<12} {'E_J / f_r':>10}  {'E_J / E_C':>10} {'E_C':>8} "
           f"{'f_01':>8} {'α':>10}")
-    print(f"{'':10} {'':12} {'(GHz)':>10} {'(GHz)':>8} "
+    print(f"{'':10} {'':12} {'(GHz)':>10} {'':12} {'(GHz)':>8}"
           f"{'(GHz)':>8} {'(MHz)':>10}")
     print("-" * 60)
     for i in range(n_total):
         ntype = "Resonator" if node_types[i] == NodeType.RESONATOR else "Transmon"
         if node_types[i] == NodeType.SQUID_COUPLER:
             ntype = "Coupler"
-        print(f"{labels[i]:<10} {ntype:<12} {E_J_or_L[i]:>10.2f} "
+        print(f"{labels[i]:<10} {ntype:<12} {E_J_or_L[i]:>10.2f} {E_J_or_L[i]/E_C[i]:>10.2f} "
               f"{E_C[i]:>8.4f} {omega[i]:>8.3f} {alpha[i]*1e3:>10.1f}")
 
     # Coupling strengths among nonlinear nodes

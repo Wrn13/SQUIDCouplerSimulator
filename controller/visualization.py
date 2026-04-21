@@ -1,5 +1,6 @@
 from matplotlib import pyplot as plt
 import numpy as np
+from typing import Optional
 
 from model.simulation_params import NoiseChannel
 
@@ -76,3 +77,9 @@ def plot_error_budget(budget: dict, title: str = "Gate Error Budget") -> plt.Fig
     ax.ticklabel_format(axis="y", style="sci", scilimits=(-3, -3))
     fig.tight_layout()
     return fig
+
+
+def plot_zz_interactions(zz_interactions):
+    loaded = np.load("ZZ_vary_coupler_caps.npz")
+    coupling_values = np.linspace(1,25,5)
+    omega_c_scan = np.linspace(4,7,200)

@@ -1,7 +1,9 @@
+from encodings import euc_jisx0213
 import itertools
 from typing import Callable, Optional
 import warnings
 
+import matplotlib.pyplot as plt
 import numpy as np
 import qutip as qt
 from model.pulses import AdiabaticCZPulse, FlatTopCosinePulse, NetZeroPulse
@@ -257,6 +259,7 @@ class TransmonCouplerSystem:
             "01": self._bare_state(dims, {qj: 1}),
             "11": self._bare_state(dims, {qi: 1, qj: 1}),
             "20": self._bare_state(dims, {qi: 2}),
+            "02": self._bare_state(dims, {qj:2})
         }
     
         # Output accumulators
@@ -273,7 +276,7 @@ class TransmonCouplerSystem:
             used: set[int] = set()
             dressed = {}
             min_ov = 1.0
-            for label in ("00", "10", "01", "11", "20"):
+            for label in ("00", "10", "01", "11", "20", "02"):
                 E, psi, k, ov = self._find_dressed_state(
                     evals, evecs, targets[label], used
                 )
@@ -291,7 +294,8 @@ class TransmonCouplerSystem:
             E01 = dressed["01"][0]
             E11 = dressed["11"][0]
             E20 = dressed["20"][0]
-            zeta_zz[idx] = (E20 - E11).real
+            E20 = dressed["02"][0]
+            zeta_zz[idx] = (E00 + E11 - E10 - E01).real
     
 
             # --- g_eff from the 2x2 block of H on the two single-
